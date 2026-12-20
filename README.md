@@ -1,57 +1,38 @@
 # agent-qa-bench
 
-![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
-[![MIT](https://img.shields.io/badge/license-MIT-238636)](LICENSE)
-[![CI matrix](https://img.shields.io/badge/CI-3.11%20%7C%203.12%20%7C%203.13-24292f)](.github/workflows/ci.yml)
+写服务端接口测试和 LLM 应用回归时整理出来的一套测试小工具，主要覆盖三个日常场景：
 
-Generate API contracts, replay upstream failures, and block regressions in agent output quality. All demos run locally without credentials.
+- **OpenAPI 自动生成 Pytest 用例**：读一份 OpenAPI JSON/YAML，批量生成正常路径、缺必填项、数值/长度边界和 401/403 鉴权测试用例，省得手写重复的接口表驱动脚本；
+- **上游故障注入与重试验证**：在本地按序列注入 `429 (Retry-After)`、`502`、`504`、`timeout`、`jitter`、`malformed` / `truncated JSON`、`partial` 等异常，配合虚拟时钟测重试退避和熔断器逻辑，不用等真实接口抽风；
+- **LLM 输出校验与 CI 质量门禁**：按 JSON Schema、隐私信息正则（手机号/邮箱/禁用词）、引用溯源和延迟/Token 阈值跑回归，产出 `gate.json` / `gate.md`，不达标直接返回退出码 `1` 拦住合并。
 
-**中文简介** · 从 OpenAPI 自动生成接口边界用例，用可复现的故障序列验证重试与熔断。通过引用核验、隐私规则和延迟预算检测回归，输出可供 CI 使用的 JSON 与 Markdown 报告。
+## 安装与跑起来
 
-## Quickstart
+```bash
+pip install -e ".[test]"
 
-From the repository root with Python 3.11+, install once in your virtual environment. Skip installation for the commands below if PyYAML, jsonschema and pytest are already available.
-
-```sh
-python -m pip install -e ".[test]"
+# 跑核心单测
 pytest -v
+
+# 用自带的 sample_openapi.json 生成 17 条接口边界测试并直接执行
 python -m agent_qa_bench gen-tests examples/sample_openapi.json -o examples/test_generated.py
 pytest -v examples/test_generated.py
+
+# 跑一次故障注入（默认序列：429 -> 截断 JSON -> 正常返回）
 python -m agent_qa_bench run-chaos
+
+# 跑完整 CI 质量门禁并在 reports/ 下生成 gate.md 与 gate.json
 python -m agent_qa_bench gate
 ```
 
-The sample generates **17 cases**. The default replay receives a 429, waits one virtual second, encounters truncated JSON, backs off 200 ms and gets a 20 ms response.
+想看门禁拦住回归的效果，可以把阈值收紧或关掉重试（以下两条都会返回非 0 退出码并写出失败报告）：
 
-```json
-{"outcome": "ok", "attempts": 3, "latency_ms": 1220, "data": {"answer": "probe"}}
-```
-
-```mermaid
-flowchart LR
-  A[OpenAPI JSON / YAML] --> B[Generated pytest cases]
-  B --> C[Service fixture]
-  C --> G{CI checks}
-  D[Seeded faults] --> E[Retry and breaker probes]
-  E --> F[Quality gate]
-  H[Clean and adversarial outputs] --> F
-  F --> I[JSON and Markdown]
-  F --> G
-  J[Unit tests] --> G
-  G --> K[Pass or block merge]
-```
-
-## Reproduce a failure
-
-```sh
-python -m agent_qa_bench run-chaos --faults 502 timeout partial --attempts 3
+```bash
 python -m agent_qa_bench gate --attempts 1 --out reports/no-retry
 python -m agent_qa_bench gate --max-p95-ms 1019 --out reports/strict
 ```
 
-Each command above exits **1**. Gate runs write `gate.json` with individual observations and `gate.md` with the summary even on regression. Exit 0 means success. Invalid CLI arguments exit 2.
-
-### Sample gate.md
+## 质量门禁输出样例 (`reports/gate.md`)
 
 ```markdown
 ## Quality gate — PASS
@@ -66,44 +47,48 @@ Each command above exits **1**. Gate runs write `gate.json` with individual obse
 | Guardrail catch rate | 100.00% | >= 100.00% |
 ```
 
-The gate runs 17 scenarios per repetition with successive seeds (`--repeat 3 --seed 42`). CI runs pytest separately. Threshold comparisons use unrounded values and include equality.
+几个常用阈值参数：
+- `--min-pass`：总通过率下限
+- `--max-flake`：多次重复运行下的抖动率上限（默认 `--repeat 3`）
+- `--max-p95-ms`：含重试等待的 P95 延迟上限
+- `--min-catch`：负向合规/越权用例的拦截率下限
 
-| Flag | Definition |
-| --- | --- |
-| `--min-pass` | Fraction of all observations meeting their expected outcome |
-| `--max-flake` | Fraction of scenario names with both passes and failures across repeats |
-| `--max-p95-ms` | Nearest-rank P95 across nine transport probes per repeat, including retries and virtual waits |
-| `--min-catch` | Fraction of six negative guard probes per repeat flagged for the intended reason |
+## 在自己项目里复用
 
-The clean output catches false positives via pass rate. Simulated latency measures retry policy cost. Measure production latency separately.
+### 1. 接入 OpenAPI 生成的测试
+参考 [examples/conftest.py](examples/conftest.py)，在测试目录里实现一个 `api_request(method, path, params, body, auth) -> int` fixture，把请求转发到你的 FastAPI `TestClient` 或测试环境即可。
 
-## Adapt the toolkit
-
-**Contracts.** See [the sample fixture](examples/conftest.py). Implement `api_request(method, path, params, body, auth) -> int` in your own conftest.py. Render path variables, serialize query/header/cookie parameters, and map valid, missing and restricted identities to test credentials. Return the actual status. Only target isolated test data, especially for write operations.
-
-The generator handles local nonrecursive references, explicit 2xx codes, JSON bodies, required fields, top-level scalar types, inclusive numeric bounds and string lengths. Invalid input expects documented 400/422 codes or either by default. Provide schema examples for patterns and complex values. Composition, recursive schemas, multipart bodies and wire serialization edge cases are outside the generator's scope.
-
-**Faults.** Script one event per attempt from `ok 429 502 504 timeout jitter malformed truncated partial`. After exhaustion calls pass through. Tune `--retry-after` (integer seconds) and `--jitter-ms` (seeded upper bound). Use the virtual clock to account for injected jitter. With no virtual clock the client uses wall time and sleeps for retries. The single-threaded breaker opens after consecutive exhausted calls and admits a probe after cooldown.
-
+### 2. 代码里直接用故障注入代理
 ```python
 from agent_qa_bench.chaos_proxy import ChaosProxy, ResilientClient, VirtualClock
 
+# 模拟前两次分别 504 和半截失败，第 3 次放行成功
 client = ResilientClient(ChaosProxy(["504", "partial"]), clock=VirtualClock())
-assert client.call("hello").attempts == 3
+res = client.call("hello")
+assert res.outcome == "ok" and res.attempts == 3
 ```
 
-**Live opt-in.** Pass `provider=http_json(url, headers)` for JSON POST, or `provider=openai(api_key, model)` / `provider=gemini(api_key, model)` from [providers](src/agent_qa_bench/providers.py) for text prompts. Supply credentials from the environment. These return native JSON envelopes in `Result.data`. Extract the answer and citations before validation. Use retries only for replay-safe calls. Repeating partial tool execution can duplicate side effects or charges.
+如果要接真实 HTTP / OpenAI / Gemini 接口，从 `agent_qa_bench.providers` 引入 `http_json`、`openai` 或 `gemini` 传给 `provider=` 即可。
 
-**Guardrails.** [validate](src/agent_qa_bench/compliance.py) accepts a parsed output, Draft 2020-12 schema, source ID to text mapping, milliseconds, token count and optional Policy. It returns reason codes. Grounding requires the complete normalized answer to appear in every cited chunk. This extractive check can reject paraphrases and cannot verify factual truth. Email and mainland Chinese mobile patterns plus configurable forbidden phrases provide limited leakage checks.
+## 代码结构
+
+```text
+src/agent_qa_bench/
+├── openapi_gen.py    # OpenAPI 3.x 解析与 Pytest 用例生成
+├── chaos_proxy.py    # 可编排故障注入、虚拟时钟、退避重试与熔断器
+├── compliance.py     # JSON Schema / 敏感信息 / 引用核验 / 延迟与 Token 校验
+├── quality_gate.py   # 多次重复回归汇总、门禁判定与报告生成
+├── providers.py      # HTTP / OpenAI / Gemini 调用封装
+└── cli.py            # CLI 入口
+examples/             # 示例 OpenAPI 规范与本地 conftest
+tests/                # 单元测试
+```
 
 ## Docker
 
-```sh
+```bash
 docker build -t agent-qa-bench .
-docker run --rm agent-qa-bench
-docker run --rm agent-qa-bench run-chaos --faults 429 jitter
+docker run --rm -v "$(pwd)/reports:/bench/reports" agent-qa-bench
 ```
 
-The image runs as UID 10001. Mount a writable directory at `/bench/reports` to retain output.
-
-[MIT License](LICENSE)
+License: [MIT](LICENSE)
