@@ -1,0 +1,33 @@
+name: regression
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install ".[test]"
+      - run: pytest -v
+      - name: Verify generated contract
+        run: |
+          agent-qa-bench gen-tests examples/sample_openapi.json -o examples/test_generated.py
+          pytest -v examples/test_generated.py
+      - name: Score chaos and guardrail probes
+        if: always()
+        run: python -m agent_qa_bench gate
+      - name: Append gate summary
+        if: always() && hashFiles('reports/gate.md') != ''
+        run: cat reports/gate.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-${{ matrix.python }}
+          path: reports/

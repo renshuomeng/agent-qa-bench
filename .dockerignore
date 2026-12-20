@@ -1,0 +1,10 @@
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!src/
+!src/agent_qa_bench/
+!src/agent_qa_bench/*.py
+!examples/
+!examples/*.py
+!examples/*.json

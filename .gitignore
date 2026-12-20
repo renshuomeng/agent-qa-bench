@@ -9,3 +9,4 @@ dist/
 reports/
 generated/
 .env
+examples/test_generated.py
